@@ -92,6 +92,14 @@ class QuoteRequest(BaseModel):
         max_length=8,
         description="至多 8 个备选补资 UTXO；每个对应一种“找零 + 该 UTXO”的子交易组合",
     )
+    brief: bool = Field(
+        default=False,
+        description=(
+            "true=简报模式：只按原规则给出各组合的最低手续费 / 可行性 / 资金缺口，"
+            "有解时给出中选输入，并签发补查凭据；简报阶段跳过所有组合的最吃紧局面计算。"
+            "默认 false：照常返回含每个组合最吃紧局面的完整报价"
+        ),
+    )
 
     @field_validator("target_rate_sat_vb", mode="before")
     @classmethod
@@ -169,7 +177,14 @@ class OptionQuote(BaseModel):
     )
     infeasible_reason_code: str | None = None
     infeasible_reason_zh: str | None = None
-    tightest_state: TightestState
+    tightest_state: TightestState | None = Field(
+        None,
+        description=(
+            "该组合在给定手续费下费率最低的“最吃紧”依赖确认局面。"
+            "简报模式（brief=true）下跳过该计算，字段为 null；"
+            "可用简报凭据调用 POST /api/cpfp/follow-up 单独补查某一组合"
+        ),
+    )
 
 
 class SelectedQuote(BaseModel):
@@ -180,7 +195,10 @@ class SelectedQuote(BaseModel):
     child_vsize: int
     change_output_sats: int
     change_min_sats: int
-    tightest_state: TightestState = Field(..., description="按此报价后最吃紧的依赖确认情形及已确认祖先")
+    tightest_state: TightestState | None = Field(
+        None,
+        description="按此报价后最吃紧的依赖确认情形及已确认祖先；简报模式下为 null，需用凭据补查"
+    )
 
 
 class QuoteResponse(BaseModel):
@@ -197,3 +215,82 @@ class QuoteResponse(BaseModel):
     selected: SelectedQuote | None = None
     options: list[OptionQuote]
     warnings: list[str] = Field(default_factory=list)
+    mode: str = Field(
+        "full",
+        description="full=完整报价（含最吃紧局面）；brief=简报（跳过最吃紧局面计算，附带凭据）",
+    )
+    receipt: "BriefReceipt | None" = Field(
+        None, description="简报模式签发的补查凭据；完整报价模式下为 null"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 简报凭据与补查
+# --------------------------------------------------------------------------- #
+
+
+class BriefReceipt(BaseModel):
+    """简报模式返回的补查凭据：10 分钟内可凭它补查原报价中的任一组合。"""
+
+    credential: str = Field(
+        ...,
+        description=(
+            "不透明随机凭据（服务端持久化，重启不丢）。同一付款改报费率或补资后，"
+            "旧凭据仍指向签发时的原报价；有效期为签发后 10 分钟"
+        ),
+    )
+    option_ids: list[str] = Field(
+        ..., description="原报价包含的全部组合标识；补查时 option_id 必须在其中，否则拒绝"
+    )
+    selected_option_id: str | None = Field(
+        None, description="原报价的中选组合标识；原报价无解时为 null"
+    )
+    payment_txid: str
+    target_rate_sat_vb: str
+    issued_at: str = Field(..., description="凭据签发时间（UTC，ISO 8601）")
+    expires_at: str = Field(..., description="凭据过期时间（UTC，ISO 8601），签发后 10 分钟")
+    ttl_seconds: int = Field(600, description="有效期秒数（固定 10 分钟）")
+    follow_up_path: str = Field(
+        "/api/cpfp/follow-up",
+        description="凭凭据与 option_id 补查单个组合最吃紧局面的端点（短别名 /follow-up）",
+    )
+
+
+class FollowUpRequest(BaseModel):
+    credential: str = Field(..., min_length=16, max_length=128, description="简报模式返回的凭据")
+    option_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=120,
+        description="要审看的组合标识：change_only 或 funding:<txid>:<vout>，须属于原报价",
+    )
+
+
+class FollowUpResponse(BaseModel):
+    """补查回执：option 与用原请求直接做完整报价时该组合的内容一致。"""
+
+    mode: str = "follow_up"
+    credential: str = Field(..., description="回显使用的凭据")
+    option_id: str
+    payment_txid: str
+    target_rate_sat_vb: str
+    receipt_issued_at: str
+    receipt_expires_at: str
+    ttl_seconds: int
+    tightest_states_computed: int = Field(
+        ..., description="本次补查实际计算的最吃紧局面数量（仅所请求的 1 个组合，恒为 1）"
+    )
+    option: OptionQuote = Field(
+        ...,
+        description=(
+            "该组合的完整组合回执，结构与字段值均与“用简报原始请求直接调用完整报价”"
+            "得到的对应 options 元素一致（含 tightest_state）"
+        ),
+    )
+    selected_option_id: str | None = Field(
+        None, description="原报价中选组合标识；本 option 是否中选见 option.selected"
+    )
+
+
+# BriefReceipt 定义在 QuoteResponse 之后，重建以解析前向引用
+QuoteResponse.model_rebuild()

@@ -1,5 +1,12 @@
 __pycache__/
 *.pyc
 .venv/
+.pylibs/
 .pytest_cache/
 *.egg-info/
+
+# 本地直跑（无 /data 权限）时的简报凭据回退目录
+.cpfp-offline-quote/
+*.db
+*.db-wal
+*.db-shm

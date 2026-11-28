@@ -3,11 +3,16 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: cpfp-offline-quote:1.0.0
+    image: cpfp-offline-quote:1.1.0
     container_name: cpfp-offline-quote
     ports:
       # 宿主机 8000 -> 容器 8000；如本机端口被占用可改成 "18000:8000"
       - "8000:8000"
+    environment:
+      # 简报凭据 SQLite 路径；命名卷保证服务重启后 10 分钟内凭据仍可补查
+      CPFP_CREDENTIAL_DB: /data/credentials.db
+    volumes:
+      - cpfp-credential-data:/data
     restart: unless-stopped
     healthcheck:
       test:
@@ -19,3 +24,6 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
+
+volumes:
+  cpfp-credential-data:

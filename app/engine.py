@@ -27,13 +27,17 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 
+from .credentials import CredentialError, CredentialStore, StoredQuote, isoformat_utc
 from .models import (
+    BriefReceipt,
     ChildInput,
     ConfirmedAncestor,
+    FollowUpResponse,
     OptionQuote,
     QuoteRequest,
     QuoteResponse,
@@ -41,6 +45,28 @@ from .models import (
     TightestState,
     UnconfirmedTxIn,
 )
+
+# --------------------------------------------------------------------------- #
+# 轻量计量：统计本次请求实际计算了多少个组合的最吃紧局面。
+# 完整报价 = 组合数（1 + 补资 UTXO 数）；简报 = 0；补查 = 1。
+# 用 ContextVar 以便测试与演示端点在各自调用上下文里独立计数。
+# --------------------------------------------------------------------------- #
+
+tightest_calls: ContextVar[int] = ContextVar("tightest_calls", default=0)
+
+
+class tightest_counter:  # noqa: N801 - 上下文管理器风格的小工具
+    """进入时把最吃紧局面计数置零；退出时**保留**计数，
+    以便 follow_up_quote 返回后调用方仍能读出本次请求算了几个最吃紧局面。
+    每个公开入口（calculate_quote / calculate_brief_quote / follow_up 内部）
+    都会在开头重新置零，因此不会跨请求累积。"""
+
+    def __enter__(self) -> "tightest_counter":
+        tightest_calls.set(0)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
 
 
 class QuoteInputError(Exception):
@@ -424,16 +450,18 @@ def _ceil_div(numerator: int, denominator: int) -> int:
     return -((-numerator) // denominator)
 
 
-def analyze_option(
+def analyze_option_metrics(
     req: QuoteRequest,
-    graph: Graph,
     spec: OptionSpec,
     target: Fraction,
-    target_text: str,
     total_u_fee: int,
     total_u_vsize: int,
     min_h: int,
-) -> OptionQuote:
+) -> dict:
+    """只算组合的基础指标（最低手续费、可行性、缺口、找零、原因码）。
+
+    不枚举该组合在最终手续费下的最吃紧局面 —— 简报模式对全部组合只走到这里。
+    """
     # h(S) = target 分母归一后的 target_n*V_S - target_d*F_S；
     # min_g = min_h / target_d。
     tn, td = target.numerator, target.denominator
@@ -463,9 +491,33 @@ def analyze_option(
                 f"但找零下限只允许最多 {max_fee} 聪手续费，还差 {shortfall} 聪"
             )
 
+    return {
+        "required_fee": required_fee,
+        "max_fee": max_fee,
+        "feasible": feasible,
+        "shortfall": shortfall,
+        "change_output": change_output,
+        "reason_code": reason_code,
+        "reason_zh": reason_zh,
+    }
+
+
+def analyze_option(
+    req: QuoteRequest,
+    graph: Graph,
+    spec: OptionSpec,
+    target: Fraction,
+    target_text: str,
+    total_u_fee: int,
+    total_u_vsize: int,
+    min_h: int,
+) -> OptionQuote:
+    """完整组合分析：基础指标 + 枚举该组合的最吃紧局面（完整报价 / 补查使用）。"""
+    m = analyze_option_metrics(req, spec, target, total_u_fee, total_u_vsize, min_h)
+    tightest_calls.set(tightest_calls.get() + 1)
     tightest = _build_tightest_state(
         graph,
-        required_fee=required_fee,
+        required_fee=m["required_fee"],
         child_vsize=spec.child_vsize,
         target=target,
         target_text=target_text,
@@ -476,17 +528,17 @@ def analyze_option(
     return OptionQuote(
         option_id=spec.option_id,
         uses_funding=spec.uses_funding,
-        feasible=feasible,
+        feasible=m["feasible"],
         selected=False,
         child_inputs=spec.child_inputs,
         input_total_sats=spec.input_total_sats,
         child_vsize=spec.child_vsize,
-        required_fee_sats=required_fee,
-        max_fee_under_change_rule_sats=max_fee,
-        shortfall_sats=shortfall,
-        change_output_sats=change_output,
-        infeasible_reason_code=reason_code,
-        infeasible_reason_zh=reason_zh,
+        required_fee_sats=m["required_fee"],
+        max_fee_under_change_rule_sats=m["max_fee"],
+        shortfall_sats=m["shortfall"],
+        change_output_sats=m["change_output"],
+        infeasible_reason_code=m["reason_code"],
+        infeasible_reason_zh=m["reason_zh"],
         tightest_state=tightest,
     )
 
@@ -559,7 +611,8 @@ def build_option_specs(req: QuoteRequest) -> list[OptionSpec]:
     return specs
 
 
-def calculate_quote(req: QuoteRequest) -> QuoteResponse:
+def _common_inputs(req: QuoteRequest) -> tuple[Graph, Fraction, str, list[OptionSpec], int, int, int]:
+    """图、目标费率、组合规格与全局最紧赤字 —— 简报 / 完整 / 补查共用。"""
     graph = build_graph(req)
     target = target_to_fraction(req.target_rate_sat_vb)
     target_text = format(req.target_rate_sat_vb, "f")
@@ -575,26 +628,10 @@ def calculate_quote(req: QuoteRequest) -> QuoteResponse:
         tn * graph.sum_vsize[mask] - td * graph.sum_fee[mask]
         for mask in graph.valid_masks
     )
+    return graph, target, target_text, specs, total_u_fee, total_u_vsize, min_h
 
-    options = [
-        analyze_option(
-            req,
-            graph,
-            spec,
-            target,
-            target_text,
-            total_u_fee,
-            total_u_vsize,
-            min_h,
-        )
-        for spec in specs
-    ]
 
-    feasible_indexes = [i for i, opt in enumerate(options) if opt.feasible]
-    selected: SelectedQuote | None = None
-    summary: str
-    status: str
-
+def _collect_warnings(req: QuoteRequest) -> list[str]:
     warnings: list[str] = []
     for fu in req.funding_utxos:
         if fu.confirmations == 0:
@@ -602,6 +639,40 @@ def calculate_quote(req: QuoteRequest) -> QuoteResponse:
                 f"补资 UTXO {short_txid(fu.txid)}:{fu.vout} 报告 confirmations=0；"
                 "本服务按“补资来自已确认交易、不引入额外祖先”处理，请调用方自行核实"
             )
+    return warnings
+
+
+def _option_from_metrics(req: QuoteRequest, spec: OptionSpec, m: dict) -> OptionQuote:
+    """简报组合：只有基础指标，tightest_state 留空（跳过最吃紧局面计算）。"""
+    return OptionQuote(
+        option_id=spec.option_id,
+        uses_funding=spec.uses_funding,
+        feasible=m["feasible"],
+        selected=False,
+        child_inputs=spec.child_inputs,
+        input_total_sats=spec.input_total_sats,
+        child_vsize=spec.child_vsize,
+        required_fee_sats=m["required_fee"],
+        max_fee_under_change_rule_sats=m["max_fee"],
+        shortfall_sats=m["shortfall"],
+        change_output_sats=m["change_output"],
+        infeasible_reason_code=m["reason_code"],
+        infeasible_reason_zh=m["reason_zh"],
+        tightest_state=None,
+    )
+
+
+def _build_summary(
+    req: QuoteRequest,
+    options: list[OptionQuote],
+    graph: Graph,
+    target_text: str,
+    brief: bool,
+) -> tuple[str, str, SelectedQuote | None]:
+    """按原规则做选优并生成结论；brief 只影响中文措辞，不影响选优结果。"""
+    feasible_indexes = [i for i, opt in enumerate(options) if opt.feasible]
+    selected: SelectedQuote | None = None
+    status: str
 
     if not feasible_indexes:
         status = "infeasible"
@@ -615,57 +686,127 @@ def calculate_quote(req: QuoteRequest) -> QuoteResponse:
             f"不低于 {req.change_min_sats} 聪找零”的限制下，没有任何组合能保证付款在任意"
             f"依赖确认顺序下合计费率达到 {target_text} 聪/vB。{lines}"
         )
-    else:
-        # 最低手续费；平手时优先不补资，再优先调用方提供顺序靠前者
-        best_i = min(
-            feasible_indexes,
-            key=lambda i: (
-                options[i].required_fee_sats,
-                1 if options[i].uses_funding else 0,
-                i,
-            ),
-        )
-        chosen = options[best_i]
-        chosen.selected = True
+        if brief:
+            summary += "（简报未计算各组合最吃紧局面，可凭凭据逐组合补查）"
+        return status, summary, selected
 
-        if chosen.option_id == "change_only":
+    # 最低手续费；平手时优先不补资，再优先调用方提供顺序靠前者
+    best_i = min(
+        feasible_indexes,
+        key=lambda i: (
+            options[i].required_fee_sats,
+            1 if options[i].uses_funding else 0,
+            i,
+        ),
+    )
+    chosen = options[best_i]
+    chosen.selected = True
+
+    if chosen.option_id == "change_only":
+        reason = (
+            f"只花付款找零即可：在全部 {len(feasible_indexes)} 个"
+            f"可行组合中，本组合所需手续费最低（{chosen.required_fee_sats} 聪），"
+            "且无需动用补资 UTXO"
+        )
+    else:
+        co = options[0]
+        if not co.feasible:
             reason = (
-                f"只花付款找零即可：在全部 {len([o for o in options if o.feasible])} 个"
-                f"可行组合中，本组合所需手续费最低（{chosen.required_fee_sats} 聪），"
-                "且无需动用补资 UTXO"
+                f"只花付款找零不可行（{co.infeasible_reason_zh}）；"
+                f"加用一个补资 UTXO 后，{chosen.option_id} 以最低手续费 "
+                f"{chosen.required_fee_sats} 聪成为中选方案"
             )
         else:
-            co = options[0]
-            if not co.feasible:
-                reason = (
-                    f"只花付款找零不可行（{co.infeasible_reason_zh}）；"
-                    f"加用一个补资 UTXO 后，{chosen.option_id} 以最低手续费 "
-                    f"{chosen.required_fee_sats} 聪成为中选方案"
-                )
-            else:
-                reason = (
-                    f"只花付款找零本身可行（最低 {co.required_fee_sats} 聪），"
-                    f"但按给定的各组合虚拟大小，{chosen.option_id} 达到同样保证只需 "
-                    f"{chosen.required_fee_sats} 聪、手续费更低，故按最低手续费原则中选"
-                )
+            reason = (
+                f"只花付款找零本身可行（最低 {co.required_fee_sats} 聪），"
+                f"但按给定的各组合虚拟大小，{chosen.option_id} 达到同样保证只需 "
+                f"{chosen.required_fee_sats} 聪、手续费更低，故按最低手续费原则中选"
+            )
 
-        selected = SelectedQuote(
-            option_id=chosen.option_id,
-            selection_reason_zh=reason,
-            child_inputs=chosen.child_inputs,
-            child_fee_sats=chosen.required_fee_sats,
-            child_vsize=chosen.child_vsize,
-            change_output_sats=chosen.change_output_sats or 0,
-            change_min_sats=req.change_min_sats,
-            tightest_state=chosen.tightest_state,
+    selected = SelectedQuote(
+        option_id=chosen.option_id,
+        selection_reason_zh=reason,
+        child_inputs=chosen.child_inputs,
+        child_fee_sats=chosen.required_fee_sats,
+        child_vsize=chosen.child_vsize,
+        change_output_sats=chosen.change_output_sats or 0,
+        change_min_sats=req.change_min_sats,
+        tightest_state=chosen.tightest_state,  # 简报模式下为 None
+    )
+    status = "quoted"
+    input_desc = "付款找零" if not chosen.uses_funding else "付款找零 + 1 个补资 UTXO"
+    summary = (
+        f"有解：{input_desc}，子交易手续费 {chosen.required_fee_sats} 聪，"
+        f"唯一找零 {chosen.change_output_sats} 聪（下限 {req.change_min_sats}）。"
+        f"已枚举 {graph.enumerated_states} 个依赖合法的已确认祖先集合，"
+        "可保证付款未确认期间任意祖先先确认，合计费率均达标。"
+    )
+    if brief:
+        summary += "（简报未计算各组合最吃紧局面，可凭返回凭据按 option_id 补查）"
+    return status, summary, selected
+
+
+def calculate_quote(req: QuoteRequest) -> QuoteResponse:
+    """完整报价：每个组合都枚举最吃紧局面（默认调用路径，行为与原规则一致）。"""
+    with tightest_counter():
+        graph, target, target_text, specs, total_u_fee, total_u_vsize, min_h = _common_inputs(req)
+        options = [
+            analyze_option(
+                req, graph, spec, target, target_text, total_u_fee, total_u_vsize, min_h
+            )
+            for spec in specs
+        ]
+        status, summary, selected = _build_summary(req, options, graph, target_text, brief=False)
+        warnings = _collect_warnings(req)
+
+    return QuoteResponse(
+        feasible=selected is not None,
+        status=status,
+        summary_zh=summary,
+        target_rate_sat_vb=target_text,
+        payment_txid=req.payment_txid,
+        ancestor_count=len(graph.ancestors),
+        enumerated_states=graph.enumerated_states,
+        ignored_txids=graph.ignored_txids,
+        selected=selected,
+        options=options,
+        warnings=warnings,
+        mode="full",
+        receipt=None,
+    )
+
+
+def calculate_brief_quote(req: QuoteRequest, store: CredentialStore) -> QuoteResponse:
+    """简报报价：跳过所有组合的最吃紧局面计算，只给基础指标并签发凭据。"""
+    with tightest_counter():
+        graph, target_frac, target_text, specs, total_u_fee, total_u_vsize, min_h = _common_inputs(req)
+        options: list[OptionQuote] = []
+        for spec in specs:
+            m = analyze_option_metrics(
+                req, spec, target_frac, total_u_fee, total_u_vsize, min_h
+            )
+            options.append(_option_from_metrics(req, spec, m))
+        status, summary, selected = _build_summary(req, options, graph, target_text, brief=True)
+        warnings = _collect_warnings(req)
+
+        assert tightest_calls.get() == 0  # 简报阶段不得计算任何最吃紧局面
+
+        record = store.issue(
+            request_payload=req.model_dump(mode="json"),
+            option_ids=[o.option_id for o in options],
+            selected_option_id=selected.option_id if selected else None,
+            payment_txid=req.payment_txid,
+            target_rate_sat_vb=target_text,
         )
-        status = "quoted"
-        input_desc = "付款找零" if not chosen.uses_funding else "付款找零 + 1 个补资 UTXO"
-        summary = (
-            f"有解：{input_desc}，子交易手续费 {chosen.required_fee_sats} 聪，"
-            f"唯一找零 {chosen.change_output_sats} 聪（下限 {req.change_min_sats}）。"
-            f"已枚举 {graph.enumerated_states} 个依赖合法的已确认祖先集合，"
-            "可保证付款未确认期间任意祖先先确认，合计费率均达标。"
+        receipt = BriefReceipt(
+            credential=record.credential,
+            option_ids=record.option_ids,
+            selected_option_id=record.selected_option_id,
+            payment_txid=record.payment_txid,
+            target_rate_sat_vb=record.target_rate_sat_vb,
+            issued_at=isoformat_utc(record.issued_at),
+            expires_at=isoformat_utc(record.expires_at),
+            ttl_seconds=store.ttl_seconds,
         )
 
     return QuoteResponse(
@@ -680,4 +821,72 @@ def calculate_quote(req: QuoteRequest) -> QuoteResponse:
         selected=selected,
         options=options,
         warnings=warnings,
+        mode="brief",
+        receipt=receipt,
+    )
+
+
+def build_option_receipt(
+    req: QuoteRequest,
+    option_id: str,
+    selected: bool,
+) -> OptionQuote:
+    """只对指定的一个组合计算最吃紧局面，返回与完整报价同构的组合回执。"""
+    with tightest_counter():
+        graph, target, target_text, specs, total_u_fee, total_u_vsize, min_h = _common_inputs(req)
+        match = next((s for s in specs if s.option_id == option_id), None)
+        if match is None:
+            # 调用方（main 层）通常已比对凭据中的 option_ids；这里再兜底一次
+            raise QuoteInputError(
+                "option_not_in_quote",
+                f"组合标识 {option_id} 不属于该凭据对应的原报价",
+                {"option_id": option_id},
+            )
+        option = analyze_option(
+            req, graph, match, target, target_text, total_u_fee, total_u_vsize, min_h
+        )
+        option.selected = selected
+        assert tightest_calls.get() == 1
+    return option
+
+
+def follow_up_quote(
+    credential: str,
+    option_id: str,
+    store: CredentialStore,
+) -> FollowUpResponse:
+    """凭据补查：校验凭据 / 有效期 / 组合归属后，只算该组合的最吃紧局面。"""
+    record: StoredQuote = store.retrieve(credential)  # 无效 / 过期在此抛 CredentialError
+    if option_id not in record.option_ids:
+        raise CredentialError(
+            "option_not_in_quote",
+            f"组合标识 {option_id} 不在该凭据对应的原报价中；"
+            f"原报价组合为 {', '.join(record.option_ids)}",
+            404,
+            {
+                "option_id": option_id,
+                "valid_option_ids": record.option_ids,
+                "credential_hint": credential[:8] + "…",
+            },
+        )
+
+    # 用签发时保存的原始请求重建报价输入 —— 改报费率 / 补资不影响旧凭据
+    req = QuoteRequest.model_validate_json(record.request_json)
+    option = build_option_receipt(
+        req,
+        option_id=option_id,
+        selected=(record.selected_option_id == option_id),
+    )
+
+    return FollowUpResponse(
+        credential=credential,
+        option_id=option_id,
+        payment_txid=record.payment_txid,
+        target_rate_sat_vb=record.target_rate_sat_vb,
+        receipt_issued_at=isoformat_utc(record.issued_at),
+        receipt_expires_at=isoformat_utc(record.expires_at),
+        ttl_seconds=store.ttl_seconds,
+        tightest_states_computed=tightest_calls.get(),
+        option=option,
+        selected_option_id=record.selected_option_id,
     )

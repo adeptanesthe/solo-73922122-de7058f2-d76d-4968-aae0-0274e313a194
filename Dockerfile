@@ -11,9 +11,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 
+# 凭据落盘目录（简报补查凭据 SQLite，默认 /data/credentials.db）
+RUN mkdir -p /data
+
 # 以非 root 用户运行
 RUN useradd --create-home --uid 10001 appuser \
-    && chown -R appuser:appuser /app
+    && chown -R appuser:appuser /app /data
 USER appuser
 
 EXPOSE 8000

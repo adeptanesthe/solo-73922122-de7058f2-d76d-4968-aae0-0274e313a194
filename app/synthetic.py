@@ -198,4 +198,49 @@ BODY_EXAMPLES: dict[str, dict[str, Any]] = {
         "description": "找零被下限锁死，小额补资也无法补足费率。",
         "value": EXAMPLE_NO_SOLUTION,
     },
+    "4_brief_funding_needed": {
+        "summary": "④ 简报模式：brief=true，跳过全部最吃紧局面并签发补查凭据",
+        "description": (
+            "与示例①同一请求，仅多 \"brief\": true。响应里每个 options 元素的 "
+            "tightest_state 为 null，并在 receipt 返回 credential；"
+            "把 credential 与 option_id 填到 POST /api/cpfp/follow-up 即可只补查该组合。"
+        ),
+        "value": {**EXAMPLE_FUNDING_NEEDED, "brief": True},
+    },
+    "5_brief_no_solution": {
+        "summary": "⑤ 简报模式 + 无解：仍签发凭据，可逐组合补查缺口局面",
+        "description": (
+            "与示例③同一请求加 \"brief\": true。feasible=false、各组合缺口照常给出，"
+            "receipt.selected_option_id 为 null，凭据仍可用于补查 change_only 等组合。"
+        ),
+        "value": {**EXAMPLE_NO_SOLUTION, "brief": True},
+    },
+}
+
+
+# 补查端点的 Swagger 示例：credential 为占位符，实际请用简报响应 receipt.credential
+FOLLOW_UP_EXAMPLES: dict[str, dict[str, Any]] = {
+    "follow_up_selected_funding_option": {
+        "summary": "① 补查简报中选的补资组合（把 credential 换成简报返回值）",
+        "description": (
+            "option_id 用简报 receipt.selected_option_id（形如 funding:<txid>:<vout>）。"
+            "服务只计算这一个组合的最吃紧局面，回执与原请求直接完整报价中的对应 "
+            "options 元素一致。"
+        ),
+        "value": {
+            "credential": "<把简报响应 receipt.credential 粘贴到这里>",
+            "option_id": "funding:<selected-funding-txid>:2",
+        },
+    },
+    "follow_up_change_only": {
+        "summary": "② 补查只花找零的组合（含不可行组合的最吃紧局面）",
+        "description": (
+            "option_id=change_only 对所有简报都有效；即使该组合不可行，"
+            "也会返回其 required_fee 下的最吃紧局面。"
+        ),
+        "value": {
+            "credential": "<把简报响应 receipt.credential 粘贴到这里>",
+            "option_id": "change_only",
+        },
+    },
 }
